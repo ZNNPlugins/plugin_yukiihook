@@ -21,12 +21,12 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -34,10 +34,9 @@
 
 #include "hook/backend.h"
 #include "hook/backend/yukiihook_patch.h"
-#include "ihook_chain.hpp"
-#include "inline_hook.hpp"
 #include "log.h"
 #include "process/self.h"
+#include "yukiihook.h"
 
 extern "C" uint8_t yz_patch_text_checked(uintptr_t addr, const void* expected,
                                          const void* replacement,
@@ -66,7 +65,12 @@ struct TargetState {
   size_t span = 4;
   void* orig_target = nullptr;
   CodeIdentity identity{};
-  std::vector<const void*> owners;
+  struct OwnerEntry {
+    const void* owner = nullptr;
+    void* replacement = nullptr;
+    yukiihook_c_chain_node* node = nullptr;
+  };
+  std::vector<OwnerEntry> owners;
 };
 
 struct BusyPageRange {
@@ -345,79 +349,64 @@ class PatchContextGuard {
   PatchContextGuard& operator=(const PatchContextGuard&) = delete;
 };
 
-bool canAllocateTrampolinePool() {
-  if (process::probeAnonymousExecmem()) return true;
-  const long raw_ps = sysconf(_SC_PAGESIZE);
-  const size_t ps = (raw_ps > 0 && (raw_ps & (raw_ps - 1)) == 0)
-                        ? static_cast<size_t>(raw_ps)
-                        : 4096u;
-  const int fd = yuki::ihook::alloc_detail::create_memfd(ps);
-  if (fd < 0) return false;
-  void* rx = mmap(nullptr, ps, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-  bool ok = false;
-  if (rx != MAP_FAILED) {
-    void* rw = mmap(nullptr, ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (rw != MAP_FAILED) {
-      ok = true;
-      munmap(rw, ps);
-    }
-    munmap(rx, ps);
-  }
-  close(fd);
-  return ok;
-}
-
-void maybeReclaimIdlePools(bool allow_unmap_pools) {
-  if (!process::isSingleThreadedSelf()) return;
-  {
-    std::lock_guard<std::mutex> lk(g_state_mutex);
-    if (!g_target_states.empty()) return;
-  }
-  yuki::ihook::chain_manager().reclaim_quiescent();
-  if (allow_unmap_pools) {
-    yuki::ihook::reclaim_quiescent_pools();
-  }
-  if (allow_unmap_pools && yuki::ihook::chain_manager().idle()) {
-    std::lock_guard<std::mutex> lk(g_state_mutex);
-    if (g_target_states.empty()) {
-      g_unmapped_retired_ranges.clear();
-    }
-  }
+uint8_t yukiihookPatchChecked(uintptr_t addr, const void* expected,
+                              const void* replacement, size_t len,
+                              uint32_t flags, void* user_data) {
+  (void)flags;
+  (void)user_data;
+  return yz_patch_text_checked(addr, expected, replacement,
+                               static_cast<unsigned int>(len));
 }
 
 bool dropOldChainForTarget(void* old_target,
-                           const std::vector<const void*>& old_owners) {
-  if (!old_target) return true;
-  bool all_dropped = true;
-  if (old_owners.empty()) {
-    all_dropped =
-        yuki::ihook::chain_manager().drop_unmapped(old_target, nullptr);
-  } else {
-    for (const void* old_owner : old_owners) {
-      if (!yuki::ihook::chain_manager().drop_unmapped(old_target, old_owner)) {
-        all_dropped = false;
-      }
+                           const std::vector<TargetState::OwnerEntry>& old_owners) {
+  if (!old_target) return false;
+  for (auto it = old_owners.rbegin(); it != old_owners.rend(); ++it) {
+    PendingPatchContext deny_patch{};
+    PatchContextGuard guard(deny_patch);
+    const int32_t rc = yukiihook_c_chain_unhook_node(
+        it->node, YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE);
+    if (rc != YUKIIHOOK_C_SUCCESS && rc != YUKIIHOOK_C_NOT_FOUND &&
+        rc != YUKIIHOOK_C_INDETERMINATE) {
+      return false;
     }
   }
-  return all_dropped;
+  return true;
 }
+
+int32_t yukiihookImageEvent(uint32_t event,
+                            const yukiihook_c_image_view* view,
+                            void* user_data);
 
 bool yukiihookInit() {
   std::call_once(g_init_once, [] {
     pthread_atfork(yukiihookAtforkPrepare, yukiihookAtforkParent,
                    yukiihookAtforkChild);
   });
-  return canAllocateTrampolinePool();
+  static const bool backend_ready = [] {
+    yukiihook_c_patch_backend backend{};
+    backend.struct_size = sizeof(backend);
+    backend.kind = YUKIIHOOK_C_BACKEND_CUSTOM;
+    backend.patch_checked = yukiihookPatchChecked;
+    backend.capabilities = YUKIIHOOK_C_BACKEND_CAP_NONE;
+    if (yukiihook_c_set_backend(&backend) != YUKIIHOOK_C_SUCCESS) return false;
+    if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYSTEM_PRE_UNMAP)) {
+      yukiihook_c_image_observer* observer = nullptr;
+      if (yukiihook_c_register_image_observer(yukiihookImageEvent, nullptr,
+                                              &observer) != YUKIIHOOK_C_SUCCESS) {
+        return false;
+      }
+    }
+    return true;
+  }();
+  return backend_ready;
 }
 
 bool yukiihookHook(void* target, void* replacement, void** original) {
   if (!target || !replacement) return false;
-  std::call_once(g_init_once, [] {
-    pthread_atfork(yukiihookAtforkPrepare, yukiihookAtforkParent,
-                   yukiihookAtforkChild);
-  });
+  if (!yukiihookInit()) return false;
   OpReadLock op_lock;
-  maybeReclaimIdlePools(true);
+  yukiihook_c_drain_retired(0);
 
   const uintptr_t code_addr = canonicalAddr(target);
   PageOpLock page_lock(code_addr, kMaxSpanBytes);
@@ -449,7 +438,7 @@ bool yukiihookHook(void* target, void* replacement, void** original) {
   bool had_mismatch = false;
   void* stale_target = nullptr;
   size_t stale_span = 0;
-  std::vector<const void*> stale_owners;
+  std::vector<TargetState::OwnerEntry> stale_owners;
   {
     std::lock_guard<std::mutex> lk(g_state_mutex);
     if (overlapsRetiredRangeLocked(code_addr, exec_span)) {
@@ -488,14 +477,19 @@ bool yukiihookHook(void* target, void* replacement, void** original) {
 
   (void)process::recordCodeEntryBti(code_addr);
   const void* owner = process::currentHookCallerOwner();
-  const char* reason = nullptr;
   bool ok = false;
+  int32_t install_rc = YUKIIHOOK_C_INDETERMINATE;
+  yukiihook_c_chain_node* node = nullptr;
   bool used_mprotect = false;
   size_t actual_span = 4;
   {
     PatchContextGuard guard(ctx);
-    ok = yuki::ihook::chain_manager().hook(target, replacement, original, true,
-                                           {}, &reason, owner);
+    yukiihook_c_install_options options{};
+    yukiihook_c_install_options_init(&options);
+    options.max_patch_size = kMaxSpanBytes;
+    install_rc = yukiihook_c_chain_hook_closure(target, replacement, nullptr,
+                                                &options, original, &node);
+    ok = install_rc == YUKIIHOOK_C_SUCCESS;
     used_mprotect = g_patch_ctx.used_mprotect;
     const size_t code_off = static_cast<size_t>(code_addr - ctx.page0);
     if (g_patch_ctx.max_written_end > code_off) {
@@ -509,7 +503,7 @@ bool yukiihookHook(void* target, void* replacement, void** original) {
                                        false);
     }
     LOGE("yukiihook: inlineHook %p failed: %s", target,
-         reason ? reason : "unknown");
+         yukiihook_c_error_name(install_rc));
     return false;
   }
 
@@ -528,7 +522,7 @@ bool yukiihookHook(void* target, void* replacement, void** original) {
     } else if (actual_span > st.span) {
       st.span = actual_span;
     }
-    st.owners.push_back(owner ? owner : replacement);
+    st.owners.push_back(TargetState::OwnerEntry{owner, replacement, node});
     ++st.count;
   }
   return true;
@@ -536,10 +530,7 @@ bool yukiihookHook(void* target, void* replacement, void** original) {
 
 bool yukiihookUnhook(void* target) {
   if (!target) return false;
-  std::call_once(g_init_once, [] {
-    pthread_atfork(yukiihookAtforkPrepare, yukiihookAtforkParent,
-                   yukiihookAtforkChild);
-  });
+  if (!yukiihookInit()) return false;
   OpReadLock op_lock;
 
   const uintptr_t code_addr = canonicalAddr(target);
@@ -550,6 +541,7 @@ bool yukiihookUnhook(void* target) {
   }
 
   TargetState saved{};
+  TargetState::OwnerEntry selected{};
   {
     std::lock_guard<std::mutex> lk(g_state_mutex);
     const auto it = g_target_states.find(code_addr);
@@ -558,40 +550,62 @@ bool yukiihookUnhook(void* target) {
       return false;
     }
     saved = it->second;
+    if (saved.owners.empty()) return false;
+    const void* owner = process::currentHookCallerOwner();
+    auto selected_it = saved.owners.end();
+    if (owner != nullptr) {
+      for (auto it_owner = saved.owners.end(); it_owner != saved.owners.begin();) {
+        --it_owner;
+        if (it_owner->owner == owner) {
+          selected_it = it_owner;
+          break;
+        }
+      }
+    }
+    if (selected_it == saved.owners.end()) selected_it = std::prev(saved.owners.end());
+    selected = *selected_it;
   }
 
   PendingPatchContext ctx{};
   int live_prot = 0;
   size_t live_span = saved.span;
   CodeIdentity live_id{};
-  const bool still_mapped =
-      preparePatchContext(code_addr, &ctx, &live_prot, &live_span) &&
-      captureCodeIdentity(code_addr, &live_id) &&
-      sameCodeIdentity(saved.identity, live_id);
-  if (still_mapped) {
+  const bool have_live_patch_context =
+      preparePatchContext(code_addr, &ctx, &live_prot, &live_span);
+  const bool same_mapping = have_live_patch_context &&
+                            captureCodeIdentity(code_addr, &live_id) &&
+                            sameCodeIdentity(saved.identity, live_id);
+  if (same_mapping) {
     ctx.prot0 = saved.orig_prot;
   }
 
-  void* const chain_target = saved.orig_target ? saved.orig_target : target;
-  const void* owner = process::currentHookCallerOwner();
   auto eraseOwnerFromStateLocked = [&](TargetState& st) {
-    if (owner != nullptr) {
-      for (auto oit = st.owners.begin(); oit != st.owners.end(); ++oit) {
-        if (*oit == owner) {
-          st.owners.erase(oit);
-          break;
-        }
+    for (auto oit = st.owners.end(); oit != st.owners.begin();) {
+      --oit;
+      if (oit->owner == selected.owner && oit->replacement == selected.replacement) {
+        st.owners.erase(oit);
+        break;
       }
-    } else if (!st.owners.empty()) {
-      st.owners.pop_back();
     }
   };
 
-  if (!still_mapped) {
+  if (!same_mapping) {
     LOGW("yukiihook: target %p was unmapped before inlineUnhook", target);
-    if (!yuki::ihook::chain_manager().drop_unmapped(chain_target, owner)) {
-      LOGE("yukiihook: inlineUnhook %p failed: drop_unmapped rejected", target);
-      return false;
+    if (have_live_patch_context) {
+      // A new image may occupy this address. Force the patch callback to reject
+      // the old engine bytes so BYPASS mode retires the chain without writing
+      // stale saved instructions into the replacement image.
+      {
+        PatchContextGuard guard(ctx);
+        const int32_t rc = yukiihook_c_chain_unhook_node(
+            selected.node, YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE);
+        if (rc != YUKIIHOOK_C_SUCCESS && rc != YUKIIHOOK_C_NOT_FOUND &&
+            rc != YUKIIHOOK_C_INDETERMINATE) {
+          return false;
+        }
+      }
+    } else {
+      yukiihook_c_chain_abandon_node(selected.node);
     }
     {
       std::lock_guard<std::mutex> lk(g_state_mutex);
@@ -606,16 +620,19 @@ bool yukiihookUnhook(void* target) {
         }
       }
     }
-    maybeReclaimIdlePools(false);
+    yukiihook_c_drain_retired(0);
     return true;
   }
 
   bool ok = false;
+  int32_t unhook_rc = YUKIIHOOK_C_INDETERMINATE;
   bool used_mprotect = false;
   size_t actual_span = saved.span > 0 ? saved.span : 4;
   {
     PatchContextGuard guard(ctx);
-    ok = yuki::ihook::chain_manager().unhook(chain_target, owner);
+    unhook_rc = yukiihook_c_chain_unhook_node(
+        selected.node, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES);
+    ok = unhook_rc == YUKIIHOOK_C_SUCCESS;
     used_mprotect = g_patch_ctx.used_mprotect;
     const size_t code_off = static_cast<size_t>(code_addr - ctx.page0);
     if (g_patch_ctx.max_written_end > code_off) {
@@ -629,7 +646,8 @@ bool yukiihookUnhook(void* target) {
       process::applyCodePageProtection(code_addr, actual_span, saved.orig_prot,
                                        false, false);
     }
-    LOGE("yukiihook: inlineUnhook %p failed", target);
+    LOGE("yukiihook: inlineUnhook %p failed: %s", target,
+         yukiihook_c_error_name(unhook_rc));
     return false;
   }
 
@@ -651,9 +669,118 @@ bool yukiihookUnhook(void* target) {
     const size_t restore_span = saved.span > 0 ? saved.span : 4;
     process::applyCodePageProtection(code_addr, restore_span, saved.orig_prot,
                                      true, false);
-    maybeReclaimIdlePools(false);
   }
+  yukiihook_c_drain_retired(0);
   return true;
+}
+
+bool detachUnmappedImage(uintptr_t begin, size_t size) {
+  if (begin == 0 || size == 0 || begin > UINTPTR_MAX - size) return true;
+  OpReadLock op_lock;
+  const uintptr_t end = begin + size;
+  try {
+    std::vector<std::pair<uintptr_t, yukiihook_c_chain_node*>> hooks;
+    {
+      std::lock_guard<std::mutex> lk(g_state_mutex);
+      for (const auto& [addr, state] : g_target_states) {
+        for (const auto& owner : state.owners) {
+          const uintptr_t replacement_addr = canonicalAddr(owner.replacement);
+          const bool target_unloading = addr >= begin && addr < end;
+          const bool replacement_unloading = replacement_addr >= begin &&
+                                             replacement_addr < end;
+          if (!target_unloading && !replacement_unloading) continue;
+          hooks.emplace_back(addr, owner.node);
+        }
+      }
+    }
+    for (const auto& [addr, node] : hooks) {
+      PageOpLock page_lock(addr, kMaxSpanBytes);
+      if (!page_lock.acquired()) return false;
+      TargetState saved{};
+      {
+        std::lock_guard<std::mutex> lk(g_state_mutex);
+        const auto it = g_target_states.find(addr);
+        if (it == g_target_states.end()) continue;
+        saved = it->second;
+      }
+      PendingPatchContext ctx{};
+      int live_prot = 0;
+      size_t live_span = saved.span;
+      const bool have_live_patch_context =
+          preparePatchContext(addr, &ctx, &live_prot, &live_span);
+      CodeIdentity live_id{};
+      const bool same_mapping = have_live_patch_context &&
+                                captureCodeIdentity(addr, &live_id) &&
+                                sameCodeIdentity(saved.identity, live_id);
+      if (same_mapping) ctx.prot0 = saved.orig_prot;
+      if (!node) return false;
+      bool used_mprotect = false;
+      int32_t rc = YUKIIHOOK_C_INDETERMINATE;
+      if (same_mapping) {
+        PatchContextGuard guard(ctx);
+        rc = yukiihook_c_chain_unhook_node(
+            node, YUKIIHOOK_C_UNHOOK_RESTORE_BYTES);
+        used_mprotect = g_patch_ctx.used_mprotect;
+      } else if (have_live_patch_context) {
+        // The address was reused for a different image. Make the patch callback
+        // reject the stale saved bytes so bypass teardown cannot alter it.
+        PendingPatchContext reject_ctx{};
+        PatchContextGuard guard(reject_ctx);
+        rc = yukiihook_c_chain_unhook_node(
+            node, YUKIIHOOK_C_UNHOOK_BYPASS_ON_FOREIGN_OVERWRITE);
+      } else {
+        yukiihook_c_chain_abandon_node(node);
+        rc = YUKIIHOOK_C_SUCCESS;
+      }
+      if (rc != YUKIIHOOK_C_SUCCESS && rc != YUKIIHOOK_C_NOT_FOUND &&
+          rc != YUKIIHOOK_C_INDETERMINATE) {
+        LOGW("yukiihook: image unload cleanup failed for %p: %s",
+             reinterpret_cast<void*>(addr), yukiihook_c_error_name(rc));
+        if (used_mprotect) {
+          process::applyCodePageProtection(addr, live_span, saved.orig_prot,
+                                           false, false);
+        }
+        return false;
+      }
+      bool removed_last = false;
+      {
+        std::lock_guard<std::mutex> lk(g_state_mutex);
+        const auto it = g_target_states.find(addr);
+        if (it == g_target_states.end()) continue;
+        auto owner = std::find_if(it->second.owners.begin(), it->second.owners.end(),
+                                  [&](const auto& item) {
+                                    return item.node == node;
+                                  });
+        if (owner != it->second.owners.end()) {
+          it->second.owners.erase(owner);
+          if (it->second.count > 0) --it->second.count;
+        }
+        removed_last = it->second.owners.empty();
+        if (removed_last) {
+          g_target_states.erase(it);
+          recordRetiredRangeLocked(addr, saved.span);
+        }
+      }
+      if (used_mprotect) {
+        process::applyCodePageProtection(
+            addr, live_span, saved.orig_prot, removed_last, false);
+      }
+    }
+    yukiihook_c_drain_retired(0);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+int32_t yukiihookImageEvent(uint32_t event,
+                            const yukiihook_c_image_view* view,
+                            void* user_data) {
+  (void)user_data;
+  if (!view || event != YUKIIHOOK_C_IMAGE_EVENT_PRE_UNMAP) return 0;
+  return detachUnmappedImage(view->mapping_start, view->mapping_size)
+             ? YUKIIHOOK_C_SUCCESS
+             : YUKIIHOOK_C_CONCURRENT_UNSAFE;
 }
 
 const InlineBackendVtable kYukiIhookVtable = {

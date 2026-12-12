@@ -1,6 +1,6 @@
-# yuki::ihook plugin
+# YukiIhook plugin
 
-Standalone ZNNext backend ABI 4 adapter for **yuki::ihook**. Pinned upstream engines are Git submodules. This repository has no dependency on a parent ZNNext checkout and is not the original ZygiskNext project.
+Standalone ZNNext backend ABI 4 adapter for the independently maintained **YukiIhook** engine. The pinned engine is a Git submodule built into the plugin as a static library. This repository has no dependency on a parent ZNNext checkout and is not the original ZygiskNext project.
 
 ## CMake build
 
@@ -31,6 +31,6 @@ cmake -DPLUGIN_OBJCOPY=/path/to/llvm-objcopy -DPLUGIN_TAG=v1 -DPLUGIN_RELEASE_BA
 
 ## Source and licenses
 
-`upstream-lock.json` records each upstream URL and commit; Git links and `.gitmodules` preserve the pins. Adapter/host support retain SPDX notices, `LICENSE`, and `LICENSE-DCLPL`. Upstream submodules retain their own licenses. The included host-service SDK is a versioned ABI snapshot; update it explicitly when the loader ABI changes.
+`upstream-lock.json` records the YukiIhook source URL and commit; Git links and `.gitmodules` preserve the pin. Adapter/host support retain SPDX notices, `LICENSE`, and `LICENSE-DCLPL`. The upstream submodule retains its Apache-2.0 license. The included host-service SDK is a versioned ABI snapshot; update it explicitly when the loader ABI changes.
 
-The exported `znn_plugin_query()` returns metadata ABI 1 (`PluginMetadata`) with the same fields as the ELF section. This interface and the backend vtable are checked by the loader.
+The exported `znn_plugin_query()` returns metadata ABI 1 (`PluginMetadata`) with the same fields as the ELF section. This interface and the backend vtable are checked by the loader. The embedded YukiIhook engine uses its standalone C ABI, and the adapter forwards checked text writes to ZNNext's host patch service.

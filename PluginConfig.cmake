@@ -1,5 +1,5 @@
 set(PLUGIN_ID "yukiihook")
-set(PLUGIN_NAME "yuki::ihook")
+set(PLUGIN_NAME "YukiIhook")
 set(PLUGIN_ABIS arm64-v8a armeabi-v7a)
 set(PLUGIN_KINDS inline)
 set(PLUGIN_REPOSITORY "https://github.com/ZNNPlugins/plugin_yukiihook" CACHE STRING "Public repository URL of this plugin, optionally ending in .git")

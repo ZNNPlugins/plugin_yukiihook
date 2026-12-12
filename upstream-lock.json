@@ -1,7 +1,7 @@
 [
   {
-    "path": "src/external/yukizygisk/src",
-    "url": "https://github.com/Rouyashiki/YukiZygisk.git",
-    "commit": "59283826d9fd19f630c0e463f0c78798d4f8ad8c"
+    "path": "src/external/yukiihook/src",
+    "url": "https://github.com/Rouyashiki/YukiIhook.git",
+    "commit": "aa906297962760d9c2fb21510a969d75c67cb369"
   }
 ]
