@@ -1,0 +1,13 @@
+{
+  "changelog": "https://raw.githubusercontent.com/ZNNPlugins/plugin_yukiihook/refs/heads/update/changelog.md",
+  "libUrl": {
+    "arm64-v8a": {
+      "inline": "https://github.com/ZNNPlugins/plugin_yukiihook/releases/download/v0.1.0/libinline_yukiihook-arm64-v8a.so"
+    },
+    "armeabi-v7a": {
+      "inline": "https://github.com/ZNNPlugins/plugin_yukiihook/releases/download/v0.1.0/libinline_yukiihook-armeabi-v7a.so"
+    }
+  },
+  "version": "v0.1.0",
+  "versionCode": 4
+}
